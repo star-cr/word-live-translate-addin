@@ -54,6 +54,7 @@ export const DEFAULT_CONFIG: TranslatorConfig = {
   model: "deepseek-chat",
   debounceMs: 1200,
   autoSync: true,
+  autoTranslateNew: true,
   customPrompt: "",
 };
 

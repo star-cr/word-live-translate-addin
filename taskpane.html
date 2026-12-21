@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>实时双语同步翻译</title>
+    <title>中英双向实时翻译</title>
     <!-- Office.js runtime -->
     <script src="https://appsforoffice.microsoft.com/lib/1/hosted/office.js"></script>
   </head>
@@ -12,25 +12,38 @@
       <header class="header">
         <div class="title-row">
           <div class="logo-dot"></div>
-          <h1>实时双语同步翻译</h1>
+          <h1>中英双向实时翻译</h1>
         </div>
         <span id="host-badge" class="badge badge-muted">连接中...</span>
       </header>
 
       <section class="action-card">
-        <button id="btn-translate" class="btn-primary" type="button">
-          ✨ 翻译当前段落并绑定
-        </button>
+        <div class="btn-group">
+          <button id="btn-translate" class="btn-primary" type="button">
+            ✨ 翻译当前段落
+          </button>
+          <button id="btn-translate-all" class="btn-secondary" type="button">
+            翻译全文未绑定段落
+          </button>
+        </div>
         <p class="hint">
-          将光标放在任意中文段落中点击上方按钮，自动在下一段生成英文译文并建立联动。
+          自动识别中/英文并将译文插到下一段。修改任意一段，另一段自动增量同步。
         </p>
 
         <div class="toggle-row">
           <label class="switch-label" for="toggle-autosync">
-            <span>修改中文时自动同步英文</span>
-            <small id="debounce-label">停顿 1.2 秒后触发增量更新</small>
+            <span>中英双向实时同步</span>
+            <small id="debounce-label">停顿 1.2 秒后自动增量更新对应段落</small>
           </label>
           <input id="toggle-autosync" type="checkbox" class="switch" checked />
+        </div>
+
+        <div class="toggle-row">
+          <label class="switch-label" for="toggle-autonew">
+            <span>新增段落自动翻译</span>
+            <small>新输入或粘贴的段落停顿后自动识别并翻译到下一段</small>
+          </label>
+          <input id="toggle-autonew" type="checkbox" class="switch" checked />
         </div>
       </section>
 
@@ -43,7 +56,7 @@
         </div>
         <div id="pair-list" class="pair-list">
           <div class="empty-state">
-            暂无已绑定段落。<br />选中一段中文并点击上方按钮开始。
+            暂无已绑定段落。<br />直接输入新段落，或选中已有段落点击上方按钮即可开始。
           </div>
         </div>
       </section>

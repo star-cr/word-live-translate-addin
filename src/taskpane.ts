@@ -30,14 +30,25 @@ function showToast(message: string, isError = false): void {
   }, isError ? 5000 : 2800);
 }
 
-function statusMeta(status: SyncPairStatus): { label: string; cls: string } {
+function statusMeta(pair: SyncPair): { label: string; cls: string } {
+  const dirLabel =
+    pair.activeSource === "en"
+      ? "英→中"
+      : pair.activeSource === "zh"
+      ? "中→英"
+      : "";
+
+  const status: SyncPairStatus = pair.status;
   switch (status) {
     case "synced":
-      return { label: "已同步", cls: "badge-ok" };
+      return { label: "双向已同步", cls: "badge-ok" };
     case "typing":
-      return { label: "编辑中...", cls: "badge-warn" };
+      return { label: dirLabel ? `${dirLabel} 编辑中...` : "编辑中...", cls: "badge-warn" };
     case "translating":
-      return { label: "同步翻译中...", cls: "badge-info" };
+      return {
+        label: dirLabel ? `${dirLabel} 同步中...` : "同步翻译中...",
+        cls: "badge-info",
+      };
     case "error":
       return { label: "同步失败", cls: "badge-err" };
   }
@@ -57,28 +68,34 @@ function renderPairs(pairs: SyncPair[]): void {
 
   if (pairs.length === 0) {
     container.innerHTML =
-      '<div class="empty-state">暂无已绑定段落。<br />选中一段中文并点击上方按钮开始。</div>';
+      '<div class="empty-state">暂无已绑定段落。<br />直接输入新段落，或选中已有段落点击上方按钮即可开始。</div>';
     return;
   }
 
   container.innerHTML = pairs
     .map((pair) => {
-      const { label, cls } = statusMeta(pair.status);
-      const snippet = escapeHtml(pair.currentZh || "(空段落)");
+      const { label, cls } = statusMeta(pair);
+      const topText =
+        pair.originLang === "zh"
+          ? pair.currentZh || pair.currentEn || "(空段落)"
+          : pair.currentEn || pair.currentZh || "(空段落)";
+      const dirTag = pair.originLang === "zh" ? "中⇄英" : "英⇄中";
+      const snippet = escapeHtml(topText);
       const errorHtml = pair.error
         ? `<div class="pair-error">${escapeHtml(pair.error)}</div>`
         : "";
       return `
         <div class="pair-item" data-id="${escapeHtml(pair.id)}">
           <div class="pair-top">
-            <span class="pair-index">段落 #${pair.order}</span>
+            <span class="pair-index">段落 #${pair.order} · ${dirTag}</span>
             <span class="badge ${cls}">${label}</span>
           </div>
           <div class="pair-snippet">${snippet}</div>
           ${errorHtml}
           <div class="pair-actions">
             <button type="button" data-action="focus" data-id="${escapeHtml(pair.id)}">定位</button>
-            <button type="button" data-action="sync" data-id="${escapeHtml(pair.id)}">立即同步</button>
+            <button type="button" data-action="sync-zh" data-id="${escapeHtml(pair.id)}">中→英</button>
+            <button type="button" data-action="sync-en" data-id="${escapeHtml(pair.id)}">英→中</button>
             <button type="button" class="danger" data-action="unbind" data-id="${escapeHtml(pair.id)}">解绑</button>
           </div>
         </div>
@@ -95,6 +112,7 @@ function initSettingsForm(): void {
   const debounceInput = $("input-debounce") as HTMLInputElement;
   const promptInput = $("input-prompt") as HTMLTextAreaElement;
   const autoSyncToggle = $("toggle-autosync") as HTMLInputElement;
+  const autoNewToggle = $("toggle-autonew") as HTMLInputElement;
   const debounceLabel = $("debounce-label");
 
   providerSelect.innerHTML = PROVIDER_PRESETS.map(
@@ -108,9 +126,9 @@ function initSettingsForm(): void {
   debounceInput.value = String(config.debounceMs);
   promptInput.value = config.customPrompt;
   autoSyncToggle.checked = config.autoSync;
-  debounceLabel.textContent = `停顿 ${(config.debounceMs / 1000).toFixed(1)} 秒后触发增量更新`;
+  autoNewToggle.checked = config.autoTranslateNew;
+  debounceLabel.textContent = `停顿 ${(config.debounceMs / 1000).toFixed(1)} 秒后自动增量更新对应段落`;
 
-  // Auto-open settings panel on first launch if API Key is empty
   if (!config.apiKey && config.provider !== "ollama") {
     ($("settings-details") as HTMLDetailsElement).open = true;
   }
@@ -162,7 +180,13 @@ function initSettingsForm(): void {
   autoSyncToggle.addEventListener("change", () => {
     config = { ...config, autoSync: autoSyncToggle.checked };
     saveConfig(config);
-    showToast(config.autoSync ? "已开启自动实时同步" : "已暂停自动实时同步");
+    showToast(config.autoSync ? "已开启中英双向实时同步" : "已暂停双向实时同步");
+  });
+
+  autoNewToggle.addEventListener("change", () => {
+    config = { ...config, autoTranslateNew: autoNewToggle.checked };
+    saveConfig(config);
+    showToast(config.autoTranslateNew ? "已开启新增段落自动翻译" : "已关闭新增段落自动翻译");
   });
 
   $("settings-form").addEventListener("submit", (e) => {
@@ -178,7 +202,7 @@ function initSettingsForm(): void {
       customPrompt: promptInput.value.trim(),
     };
     saveConfig(config);
-    debounceLabel.textContent = `停顿 ${(debounceMs / 1000).toFixed(1)} 秒后触发增量更新`;
+    debounceLabel.textContent = `停顿 ${(debounceMs / 1000).toFixed(1)} 秒后自动增量更新对应段落`;
     showToast("设置已保存");
   });
 }
@@ -188,10 +212,10 @@ function bindActions(): void {
   translateBtn.addEventListener("click", async () => {
     translateBtn.disabled = true;
     const originalLabel = translateBtn.textContent;
-    translateBtn.textContent = "正在翻译并绑定...";
+    translateBtn.textContent = "正在识别并翻译...";
     try {
       await engine.translateAndBindCurrentParagraph();
-      showToast("翻译完成并已建立实时绑定");
+      showToast("翻译完成并已建立双向实时绑定");
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       showToast(msg, true);
@@ -201,9 +225,30 @@ function bindActions(): void {
     }
   });
 
+  const translateAllBtn = $("btn-translate-all") as HTMLButtonElement;
+  translateAllBtn.addEventListener("click", async () => {
+    translateAllBtn.disabled = true;
+    const originalLabel = translateAllBtn.textContent;
+    translateAllBtn.textContent = "正在逐段翻译全文...";
+    try {
+      const count = await engine.translateAllUnboundParagraphs();
+      showToast(
+        count > 0
+          ? `已完成 ${count} 个未绑定段落的自动互译`
+          : "文档中没有需要翻译的未绑定段落"
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      showToast(msg, true);
+    } finally {
+      translateAllBtn.disabled = false;
+      translateAllBtn.textContent = originalLabel;
+    }
+  });
+
   $("btn-scan").addEventListener("click", async () => {
     try {
-      const pairs = await engine.scanDocument();
+      const pairs = await engine.scanDocument(true);
       showToast(`扫描完成，发现 ${pairs.length} 组已绑定段落`);
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), true);
@@ -211,7 +256,9 @@ function bindActions(): void {
   });
 
   $("pair-list").addEventListener("click", async (e) => {
-    const target = (e.target as HTMLElement).closest("button[data-action]") as HTMLButtonElement | null;
+    const target = (e.target as HTMLElement).closest(
+      "button[data-action]"
+    ) as HTMLButtonElement | null;
     if (!target) return;
     const action = target.dataset.action;
     const id = target.dataset.id;
@@ -220,9 +267,12 @@ function bindActions(): void {
     try {
       if (action === "focus") {
         await engine.focusPair(id);
-      } else if (action === "sync") {
-        await engine.syncPairNow(id);
-        showToast("已重新同步英文译文");
+      } else if (action === "sync-zh") {
+        await engine.syncPairNow(id, "zh");
+        showToast("已根据中文同步更新英文");
+      } else if (action === "sync-en") {
+        await engine.syncPairNow(id, "en");
+        showToast("已根据英文同步更新中文");
       } else if (action === "unbind") {
         await engine.unbindPair(id);
         showToast("已解除绑定（保留文本内容）");
@@ -241,7 +291,7 @@ function bootstrap(): void {
   if (isWordHost()) {
     hostBadge.textContent = "已连接 Word";
     hostBadge.className = "badge badge-ok";
-    void engine.scanDocument().then(() => {
+    void engine.scanDocument(true).then(() => {
       engine.startWatching();
     });
   } else {

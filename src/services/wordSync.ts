@@ -1,12 +1,48 @@
-import { SyncPair, TranslatorConfig } from "../types";
-import { translateFull, translateIncremental } from "./translator";
+import { LangCode, SyncPair, TranslatorConfig } from "../types";
+import {
+  detectLanguage,
+  oppositeLang,
+  translateFull,
+  translateIncremental,
+} from "./translator";
 
 const ZH_TAG_PREFIX = "wlt:zh:";
 const EN_TAG_PREFIX = "wlt:en:";
 const POLL_INTERVAL_MS = 700;
+const ECHO_SUPPRESS_MS = 1800;
 
 function generatePairId(): string {
   return `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+}
+
+function tagFor(lang: LangCode, id: string): string {
+  return `${lang === "zh" ? ZH_TAG_PREFIX : EN_TAG_PREFIX}${id}`;
+}
+
+function metaFor(lang: LangCode): { title: string; color: string } {
+  return lang === "zh"
+    ? { title: "中文", color: "#0f6cbd" }
+    : { title: "English", color: "#107c10" };
+}
+
+/**
+ * Avoids triggering auto-translation on single stray characters or punctuation.
+ */
+function isReadyForAutoTranslate(text: string): LangCode | null {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("⏳") || trimmed.startsWith("[翻译失败")) return null;
+
+  const lang = detectLanguage(trimmed);
+  if (!lang) return null;
+
+  if (lang === "zh") {
+    const zhChars = trimmed.match(/[\u4e00-\u9fff]/g)?.length ?? 0;
+    return zhChars >= 2 ? "zh" : null;
+  } else {
+    const enChars = trimmed.match(/[A-Za-z]/g)?.length ?? 0;
+    return enChars >= 4 ? "en" : null;
+  }
 }
 
 export function isWordHost(): boolean {
@@ -17,14 +53,30 @@ export function isWordHost(): boolean {
   );
 }
 
+interface UnboundCandidate {
+  text: string;
+  lastChangedAt: number;
+}
+
 /**
- * Manages paired Chinese/English Content Controls in Word and automatically
- * syncs English translations with debounce whenever a bound Chinese paragraph changes.
+ * Bidirectional Word live-translation sync engine:
+ * - Auto-detects Chinese or English and inserts translation in the next paragraph.
+ * - Watches both sides of every bound pair so editing Chinese updates English and vice versa.
+ * - Optionally watches newly added unbound paragraphs and auto-translates them after a pause.
  */
 export class WordLiveSyncEngine {
   private pairs = new Map<string, SyncPair>();
   private debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private abortControllers = new Map<string, AbortController>();
+  private suppressUntil = new Map<string, number>();
+
+  /** Tracks unbound paragraphs by index to detect newly typed/pasted paragraphs */
+  private unboundTracker = new Map<number, UnboundCandidate>();
+  /** Unbound texts that already existed on startup or were manually unbound */
+  private ignoredUnboundTexts = new Set<string>();
+  /** Prevents concurrent auto-translation of the same text */
+  private activeAutoTranslates = new Set<string>();
+
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private isPolling = false;
   private getConfig: () => TranslatorConfig;
@@ -43,9 +95,20 @@ export class WordLiveSyncEngine {
     this.onChange(list);
   }
 
-  /**
-   * Starts the background watcher that checks bound Chinese paragraphs for edits.
-   */
+  private isSuppressed(id: string, lang: LangCode): boolean {
+    const until = this.suppressUntil.get(`${id}:${lang}`) ?? 0;
+    return Date.now() < until;
+  }
+
+  private suppress(id: string, lang: LangCode): void {
+    this.suppressUntil.set(`${id}:${lang}`, Date.now() + ECHO_SUPPRESS_MS);
+  }
+
+  private hasCredentials(): boolean {
+    const cfg = this.getConfig();
+    return Boolean(cfg.baseUrl.trim()) && (Boolean(cfg.apiKey.trim()) || cfg.provider === "ollama");
+  }
+
   public startWatching(): void {
     if (this.pollTimer || !isWordHost()) return;
     this.pollTimer = setInterval(() => {
@@ -65,62 +128,96 @@ export class WordLiveSyncEngine {
   }
 
   /**
-   * Scans the current Word document for all existing `wlt:zh:*` / `wlt:en:*` pairs.
-   * Useful on startup or when reopening a previously saved document.
+   * Scans the current document for existing `wlt:zh:*` / `wlt:en:*` pairs and snapshots
+   * pre-existing unbound paragraphs so opening an existing document does not spam API calls.
    */
-  public async scanDocument(): Promise<SyncPair[]> {
+  public async scanDocument(recordUnboundBaseline = true): Promise<SyncPair[]> {
     if (!isWordHost()) return [];
 
     const found = await Word.run(async (context) => {
       const allCCs = context.document.contentControls;
       allCCs.load("items/tag, items/text");
+
+      const bodyParas = context.document.body.paragraphs;
+      if (recordUnboundBaseline) {
+        bodyParas.load("items/text, items/parentContentControlOrNullObject/isNullObject");
+      }
+
       await context.sync();
 
-      const zhMap = new Map<string, { text: string; order: number }>();
-      const enMap = new Map<string, string>();
-      let orderCounter = 0;
+      const zhMap = new Map<string, { text: string; seq: number }>();
+      const enMap = new Map<string, { text: string; seq: number }>();
+      let seq = 0;
 
       for (const cc of allCCs.items) {
+        seq += 1;
         if (cc.tag.startsWith(ZH_TAG_PREFIX)) {
           const id = cc.tag.slice(ZH_TAG_PREFIX.length);
-          orderCounter += 1;
-          zhMap.set(id, { text: cc.text.trim(), order: orderCounter });
+          zhMap.set(id, { text: cc.text.trim(), seq });
         } else if (cc.tag.startsWith(EN_TAG_PREFIX)) {
           const id = cc.tag.slice(EN_TAG_PREFIX.length);
-          enMap.set(id, cc.text.trim());
+          enMap.set(id, { text: cc.text.trim(), seq });
         }
       }
 
-      return { zhMap, enMap };
+      const unboundTexts: string[] = [];
+      if (recordUnboundBaseline) {
+        for (const p of bodyParas.items) {
+          if (p.parentContentControlOrNullObject.isNullObject) {
+            const t = p.text.trim();
+            if (t) unboundTexts.push(t);
+          }
+        }
+      }
+
+      return { zhMap, enMap, unboundTexts };
     });
 
+    if (recordUnboundBaseline) {
+      this.ignoredUnboundTexts.clear();
+      this.unboundTracker.clear();
+      for (const t of found.unboundTexts) {
+        this.ignoredUnboundTexts.add(t);
+      }
+    }
+
     const nextMap = new Map<string, SyncPair>();
-    for (const [id, { text: zhText, order }] of found.zhMap.entries()) {
-      if (!found.enMap.has(id)) continue;
-      const enText = found.enMap.get(id) ?? "";
+    const ids = Array.from(found.zhMap.keys()).filter((id) => found.enMap.has(id));
+    ids.sort((a, b) => {
+      const aMin = Math.min(found.zhMap.get(a)!.seq, found.enMap.get(a)!.seq);
+      const bMin = Math.min(found.zhMap.get(b)!.seq, found.enMap.get(b)!.seq);
+      return aMin - bMin;
+    });
+
+    ids.forEach((id, idx) => {
+      const zhEntry = found.zhMap.get(id)!;
+      const enEntry = found.enMap.get(id)!;
+      const originLang: LangCode = zhEntry.seq < enEntry.seq ? "zh" : "en";
       const existing = this.pairs.get(id);
 
       if (existing) {
         nextMap.set(id, {
           ...existing,
-          order,
-          currentZh: zhText,
-          lastEn: enText,
+          order: idx + 1,
+          originLang,
+          currentZh: zhEntry.text,
+          currentEn: enEntry.text,
         });
       } else {
         nextMap.set(id, {
           id,
-          order,
-          lastZh: zhText,
-          currentZh: zhText,
-          lastEn: enText,
+          order: idx + 1,
+          originLang,
+          lastZh: zhEntry.text,
+          currentZh: zhEntry.text,
+          lastEn: enEntry.text,
+          currentEn: enEntry.text,
           status: "synced",
           updatedAt: Date.now(),
         });
       }
-    }
+    });
 
-    // Clear timers for pairs that were deleted from the document
     for (const oldId of this.pairs.keys()) {
       if (!nextMap.has(oldId)) {
         const timer = this.debounceTimers.get(oldId);
@@ -137,17 +234,14 @@ export class WordLiveSyncEngine {
   }
 
   /**
-   * Translates the Chinese paragraph at the user's cursor, inserts the English
-   * translation in the next paragraph, and binds both via paired Content Controls.
+   * Translates the paragraph at the user's cursor (auto-detecting Chinese or English),
+   * inserts the translation in the next paragraph, and binds both for bidirectional live sync.
    */
   public async translateAndBindCurrentParagraph(): Promise<void> {
     if (!isWordHost()) {
       throw new Error("当前未运行在 Microsoft Word 环境中。");
     }
 
-    const config = this.getConfig();
-
-    // Step 1: Inspect selection and wrap Chinese paragraph + create English placeholder
     const prep = await Word.run(async (context) => {
       const selection = context.document.getSelection();
       const parentCC = selection.parentContentControlOrNullObject;
@@ -156,103 +250,117 @@ export class WordLiveSyncEngine {
       paragraphs.load("items/text");
       await context.sync();
 
-      // If cursor is already inside a bound Chinese control, just re-sync it
+      // If cursor is already inside a bound zh or en control, sync from that side immediately
       if (!parentCC.isNullObject && parentCC.tag.startsWith(ZH_TAG_PREFIX)) {
         return {
           mode: "resync" as const,
           id: parentCC.tag.slice(ZH_TAG_PREFIX.length),
-          zhText: parentCC.text.trim(),
+          sourceLang: "zh" as LangCode,
         };
       }
-
       if (!parentCC.isNullObject && parentCC.tag.startsWith(EN_TAG_PREFIX)) {
-        throw new Error("光标当前位于英文译文区域，请先将光标移回中文原文段落。");
+        return {
+          mode: "resync" as const,
+          id: parentCC.tag.slice(EN_TAG_PREFIX.length),
+          sourceLang: "en" as LangCode,
+        };
       }
 
       const paragraph = paragraphs.items[0];
       if (!paragraph) {
-        throw new Error("未检测到段落，请将光标放在一段中文中。");
+        throw new Error("未检测到段落，请将光标放在一段中文或英文中。");
       }
 
-      const zhText = paragraph.text.trim();
-      if (!zhText) {
-        throw new Error("当前段落为空，请输入中文内容后再翻译。");
+      const sourceText = paragraph.text.trim();
+      if (!sourceText) {
+        throw new Error("当前段落为空，请输入中文或英文后再翻译。");
       }
 
+      const sourceLang = detectLanguage(sourceText);
+      if (!sourceLang) {
+        throw new Error("未能识别当前段落的语言（需要包含中文或英文）。");
+      }
+
+      const targetLang = oppositeLang(sourceLang);
       const id = generatePairId();
 
-      // Wrap source Chinese paragraph
-      const zhCC = paragraph.insertContentControl();
-      zhCC.tag = `${ZH_TAG_PREFIX}${id}`;
-      zhCC.title = "中文原文";
-      zhCC.appearance = Word.ContentControlAppearance.boundingBox;
-      zhCC.color = "#0f6cbd";
+      const srcMeta = metaFor(sourceLang);
+      const tgtMeta = metaFor(targetLang);
 
-      // Insert English translation paragraph right after Chinese paragraph
-      const enParagraph = zhCC.insertParagraph("⏳ 正在翻译...", Word.InsertLocation.after);
-      const enCC = enParagraph.insertContentControl();
-      enCC.tag = `${EN_TAG_PREFIX}${id}`;
-      enCC.title = "英文译文";
-      enCC.appearance = Word.ContentControlAppearance.boundingBox;
-      enCC.color = "#107c10";
+      const srcCC = paragraph.insertContentControl();
+      srcCC.tag = tagFor(sourceLang, id);
+      srcCC.title = srcMeta.title;
+      srcCC.appearance = Word.ContentControlAppearance.boundingBox;
+      srcCC.color = srcMeta.color;
+
+      const tgtParagraph = srcCC.insertParagraph("⏳ 正在翻译...", Word.InsertLocation.after);
+      const tgtCC = tgtParagraph.insertContentControl();
+      tgtCC.tag = tagFor(targetLang, id);
+      tgtCC.title = tgtMeta.title;
+      tgtCC.appearance = Word.ContentControlAppearance.boundingBox;
+      tgtCC.color = tgtMeta.color;
 
       await context.sync();
 
       return {
         mode: "created" as const,
         id,
-        zhText,
+        sourceLang,
+        sourceText,
       };
     });
 
     if (prep.mode === "resync") {
-      await this.syncPairNow(prep.id);
+      await this.syncPairNow(prep.id, prep.sourceLang);
       return;
     }
 
-    const order = this.pairs.size + 1;
-    this.pairs.set(prep.id, {
-      id: prep.id,
-      order,
-      lastZh: "",
-      currentZh: prep.zhText,
-      lastEn: "",
-      status: "translating",
-      updatedAt: Date.now(),
-    });
-    this.emit();
-
-    try {
-      const enText = await translateFull(prep.zhText, config);
-      await this.writeEnglishTranslation(prep.id, enText);
-
-      const pair = this.pairs.get(prep.id);
-      if (pair) {
-        pair.lastZh = prep.zhText;
-        pair.currentZh = prep.zhText;
-        pair.lastEn = enText;
-        pair.status = "synced";
-        pair.error = undefined;
-        pair.updatedAt = Date.now();
-        this.emit();
-      }
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      await this.writeEnglishTranslation(prep.id, `[翻译失败: ${message}]`).catch(() => {});
-      const pair = this.pairs.get(prep.id);
-      if (pair) {
-        pair.status = "error";
-        pair.error = message;
-        this.emit();
-      }
-      throw err;
-    }
+    this.ignoredUnboundTexts.delete(prep.sourceText);
+    await this.finishInitialTranslation(prep.id, prep.sourceLang, prep.sourceText);
   }
 
   /**
-   * Immediately translates/updates a specific pair by ID using incremental diff prompt.
+   * Translates all currently unbound paragraphs in the document from top to bottom.
    */
-  public async syncPairNow(id: string): Promise<void> {
+  public async translateAllUnboundParagraphs(): Promise<number> {
+    if (!isWordHost()) {
+      throw new Error("当前未运行在 Microsoft Word 环境中。");
+    }
+
+    const targets = await Word.run(async (context) => {
+      const bodyParas = context.document.body.paragraphs;
+      bodyParas.load("items/text, items/parentContentControlOrNullObject/isNullObject");
+      await context.sync();
+
+      const list: Array<{ text: string; lang: LangCode }> = [];
+      for (const p of bodyParas.items) {
+        if (!p.parentContentControlOrNullObject.isNullObject) continue;
+        const text = p.text.trim();
+        const lang = isReadyForAutoTranslate(text);
+        if (lang) {
+          list.push({ text, lang });
+        }
+      }
+      return list;
+    });
+
+    let count = 0;
+    for (const item of targets) {
+      const created = await this.bindUnboundParagraphByText(item.text, item.lang);
+      if (created) {
+        count += 1;
+        await this.finishInitialTranslation(created.id, created.sourceLang, created.sourceText);
+      }
+    }
+
+    await this.scanDocument(false);
+    return count;
+  }
+
+  /**
+   * Immediately syncs a bound pair from `sourceLang` to its opposite language.
+   */
+  public async syncPairNow(id: string, sourceLang?: LangCode): Promise<void> {
     if (!isWordHost()) return;
 
     const existingTimer = this.debounceTimers.get(id);
@@ -261,7 +369,6 @@ export class WordLiveSyncEngine {
       this.debounceTimers.delete(id);
     }
 
-    // Abort any in-flight request for this same pair
     this.abortControllers.get(id)?.abort();
     const controller = new AbortController();
     this.abortControllers.set(id, controller);
@@ -274,16 +381,23 @@ export class WordLiveSyncEngine {
     }
 
     const pair = this.pairs.get(id);
-    const oldZh = pair?.lastZh ?? "";
-    const oldEn = liveData.enText;
-    const newZh = liveData.zhText;
+    const resolvedSource: LangCode =
+      sourceLang ?? pair?.activeSource ?? pair?.originLang ?? "zh";
+    const targetLang = oppositeLang(resolvedSource);
 
-    if (!newZh) {
-      await this.writeEnglishTranslation(id, "");
+    const newSource = resolvedSource === "zh" ? liveData.zhText : liveData.enText;
+    const oldSource =
+      resolvedSource === "zh" ? (pair?.lastZh ?? "") : (pair?.lastEn ?? "");
+    const oldTarget = targetLang === "zh" ? liveData.zhText : liveData.enText;
+
+    if (!newSource) {
+      this.suppress(id, targetLang);
+      await this.writeSideText(id, targetLang, "");
       if (pair) {
         pair.lastZh = "";
         pair.currentZh = "";
         pair.lastEn = "";
+        pair.currentEn = "";
         pair.status = "synced";
         pair.error = undefined;
         pair.updatedAt = Date.now();
@@ -293,7 +407,9 @@ export class WordLiveSyncEngine {
     }
 
     if (pair) {
-      pair.currentZh = newZh;
+      pair.currentZh = liveData.zhText;
+      pair.currentEn = liveData.enText;
+      pair.activeSource = resolvedSource;
       pair.status = "translating";
       pair.error = undefined;
       this.emit();
@@ -303,31 +419,43 @@ export class WordLiveSyncEngine {
 
     try {
       const useIncremental =
-        Boolean(oldZh) &&
-        Boolean(oldEn) &&
-        !oldEn.startsWith("⏳") &&
-        !oldEn.startsWith("[翻译失败");
+        Boolean(oldSource) &&
+        Boolean(oldTarget) &&
+        !oldTarget.startsWith("⏳") &&
+        !oldTarget.startsWith("[翻译失败");
 
-      const newEn = useIncremental
-        ? await translateIncremental(oldZh, newZh, oldEn, config, controller.signal)
-        : await translateFull(newZh, config, controller.signal);
+      const newTarget = useIncremental
+        ? await translateIncremental(
+            oldSource,
+            newSource,
+            oldTarget,
+            resolvedSource,
+            config,
+            controller.signal
+          )
+        : await translateFull(newSource, resolvedSource, config, controller.signal);
 
-      // Re-verify Chinese text hasn't changed while the API request was in flight
+      // Re-verify source side didn't change while API request was in flight
       const latest = await this.readPairText(id);
       if (!latest) return;
-      if (latest.zhText !== newZh) {
-        // User kept typing during translation; skip stale write and re-schedule
-        this.scheduleDebouncedSync(id);
+      const latestSource = resolvedSource === "zh" ? latest.zhText : latest.enText;
+      if (latestSource !== newSource) {
+        this.scheduleDebouncedSync(id, resolvedSource);
         return;
       }
 
-      await this.writeEnglishTranslation(id, newEn);
+      // Suppress echo detection on target side before writing
+      this.suppress(id, targetLang);
+      await this.writeSideText(id, targetLang, newTarget);
 
       const updatedPair = this.pairs.get(id);
       if (updatedPair) {
-        updatedPair.lastZh = newZh;
-        updatedPair.currentZh = newZh;
-        updatedPair.lastEn = newEn;
+        const finalZh = resolvedSource === "zh" ? newSource : newTarget.trim();
+        const finalEn = resolvedSource === "en" ? newSource : newTarget.trim();
+        updatedPair.lastZh = finalZh;
+        updatedPair.currentZh = finalZh;
+        updatedPair.lastEn = finalEn;
+        updatedPair.currentEn = finalEn;
         updatedPair.status = "synced";
         updatedPair.error = undefined;
         updatedPair.updatedAt = Date.now();
@@ -351,13 +479,13 @@ export class WordLiveSyncEngine {
     }
   }
 
-  /**
-   * Jumps the Word cursor to the Chinese paragraph of a bound pair.
-   */
   public async focusPair(id: string): Promise<void> {
     if (!isWordHost()) return;
+    const pair = this.pairs.get(id);
+    const focusLang: LangCode = pair?.originLang ?? "zh";
+
     await Word.run(async (context) => {
-      const controls = context.document.contentControls.getByTag(`${ZH_TAG_PREFIX}${id}`);
+      const controls = context.document.contentControls.getByTag(tagFor(focusLang, id));
       controls.load("items");
       await context.sync();
       if (controls.items[0]) {
@@ -367,9 +495,6 @@ export class WordLiveSyncEngine {
     });
   }
 
-  /**
-   * Unbinds a pair by removing the Content Control wrappers while keeping both texts intact.
-   */
   public async unbindPair(id: string): Promise<void> {
     if (!isWordHost()) return;
 
@@ -379,95 +504,292 @@ export class WordLiveSyncEngine {
     this.abortControllers.get(id)?.abort();
     this.abortControllers.delete(id);
 
-    await Word.run(async (context) => {
+    const texts = await Word.run(async (context) => {
       const zhControls = context.document.contentControls.getByTag(`${ZH_TAG_PREFIX}${id}`);
       const enControls = context.document.contentControls.getByTag(`${EN_TAG_PREFIX}${id}`);
-      zhControls.load("items");
-      enControls.load("items");
+      zhControls.load("items/text");
+      enControls.load("items/text");
       await context.sync();
 
+      const kept: string[] = [];
       for (const cc of zhControls.items) {
+        if (cc.text.trim()) kept.push(cc.text.trim());
         cc.delete(true);
       }
       for (const cc of enControls.items) {
+        if (cc.text.trim()) kept.push(cc.text.trim());
         cc.delete(true);
       }
       await context.sync();
+      return kept;
     });
+
+    // Prevent autoTranslateNew from immediately re-binding paragraphs the user just unbound
+    for (const t of texts) {
+      this.ignoredUnboundTexts.add(t);
+    }
 
     this.pairs.delete(id);
     this.emit();
   }
 
+  private async finishInitialTranslation(
+    id: string,
+    sourceLang: LangCode,
+    sourceText: string
+  ): Promise<void> {
+    const targetLang = oppositeLang(sourceLang);
+    const order = this.pairs.size + 1;
+
+    this.pairs.set(id, {
+      id,
+      order,
+      originLang: sourceLang,
+      lastZh: sourceLang === "zh" ? sourceText : "",
+      currentZh: sourceLang === "zh" ? sourceText : "",
+      lastEn: sourceLang === "en" ? sourceText : "",
+      currentEn: sourceLang === "en" ? sourceText : "",
+      activeSource: sourceLang,
+      status: "translating",
+      updatedAt: Date.now(),
+    });
+    this.emit();
+
+    const config = this.getConfig();
+
+    try {
+      const translated = await translateFull(sourceText, sourceLang, config);
+      this.suppress(id, targetLang);
+      await this.writeSideText(id, targetLang, translated);
+
+      const pair = this.pairs.get(id);
+      if (pair) {
+        const finalZh = sourceLang === "zh" ? sourceText : translated.trim();
+        const finalEn = sourceLang === "en" ? sourceText : translated.trim();
+        pair.lastZh = finalZh;
+        pair.currentZh = finalZh;
+        pair.lastEn = finalEn;
+        pair.currentEn = finalEn;
+        pair.status = "synced";
+        pair.error = undefined;
+        pair.updatedAt = Date.now();
+        this.emit();
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.suppress(id, targetLang);
+      await this.writeSideText(id, targetLang, `[翻译失败: ${message}]`).catch(() => {});
+      const pair = this.pairs.get(id);
+      if (pair) {
+        pair.status = "error";
+        pair.error = message;
+        this.emit();
+      }
+      throw err;
+    }
+  }
+
+  private async bindUnboundParagraphByText(
+    expectedText: string,
+    sourceLang: LangCode
+  ): Promise<{ id: string; sourceLang: LangCode; sourceText: string } | null> {
+    return Word.run(async (context) => {
+      const bodyParas = context.document.body.paragraphs;
+      bodyParas.load("items/text, items/parentContentControlOrNullObject/isNullObject");
+      await context.sync();
+
+      const targetPara = bodyParas.items.find(
+        (p) =>
+          p.parentContentControlOrNullObject.isNullObject &&
+          p.text.trim() === expectedText
+      );
+      if (!targetPara) return null;
+
+      const targetLang = oppositeLang(sourceLang);
+      const id = generatePairId();
+      const srcMeta = metaFor(sourceLang);
+      const tgtMeta = metaFor(targetLang);
+
+      const srcCC = targetPara.insertContentControl();
+      srcCC.tag = tagFor(sourceLang, id);
+      srcCC.title = srcMeta.title;
+      srcCC.appearance = Word.ContentControlAppearance.boundingBox;
+      srcCC.color = srcMeta.color;
+
+      const tgtParagraph = srcCC.insertParagraph("⏳ 正在翻译...", Word.InsertLocation.after);
+      const tgtCC = tgtParagraph.insertContentControl();
+      tgtCC.tag = tagFor(targetLang, id);
+      tgtCC.title = tgtMeta.title;
+      tgtCC.appearance = Word.ContentControlAppearance.boundingBox;
+      tgtCC.color = tgtMeta.color;
+
+      await context.sync();
+
+      return { id, sourceLang, sourceText: expectedText };
+    });
+  }
+
   private async pollTick(): Promise<void> {
-    if (this.isPolling || !this.getConfig().autoSync || this.pairs.size === 0) {
+    const cfg = this.getConfig();
+    if (this.isPolling || (!cfg.autoSync && !cfg.autoTranslateNew)) {
       return;
     }
 
     this.isPolling = true;
     try {
+      const checkUnbound = cfg.autoTranslateNew && this.hasCredentials();
+
       const snapshot = await Word.run(async (context) => {
         const allCCs = context.document.contentControls;
         allCCs.load("items/tag, items/text");
+
+        const bodyParas = context.document.body.paragraphs;
+        if (checkUnbound) {
+          bodyParas.load("items/text, items/parentContentControlOrNullObject/isNullObject");
+        }
+
         await context.sync();
 
         const zhTexts = new Map<string, string>();
+        const enTexts = new Map<string, string>();
         for (const cc of allCCs.items) {
           if (cc.tag.startsWith(ZH_TAG_PREFIX)) {
             zhTexts.set(cc.tag.slice(ZH_TAG_PREFIX.length), cc.text.trim());
+          } else if (cc.tag.startsWith(EN_TAG_PREFIX)) {
+            enTexts.set(cc.tag.slice(EN_TAG_PREFIX.length), cc.text.trim());
           }
         }
-        return zhTexts;
+
+        const unboundParas: Array<{ index: number; text: string }> = [];
+        if (checkUnbound) {
+          bodyParas.items.forEach((p, index) => {
+            if (p.parentContentControlOrNullObject.isNullObject) {
+              const t = p.text.trim();
+              if (t) unboundParas.push({ index, text: t });
+            }
+          });
+        }
+
+        return { zhTexts, enTexts, unboundParas };
       });
 
       let uiDirty = false;
 
-      for (const [id, pair] of this.pairs.entries()) {
-        const liveZh = snapshot.get(id);
-        if (liveZh === undefined) {
-          this.pairs.delete(id);
-          uiDirty = true;
-          continue;
-        }
+      // 1. Bidirectional watch on all bound pairs
+      if (cfg.autoSync) {
+        for (const [id, pair] of this.pairs.entries()) {
+          const liveZh = snapshot.zhTexts.get(id);
+          const liveEn = snapshot.enTexts.get(id);
 
-        // Detected a change compared to what we last saw
-        if (liveZh !== pair.currentZh) {
-          pair.currentZh = liveZh;
-          if (liveZh !== pair.lastZh) {
-            pair.status = "typing";
-            pair.error = undefined;
-            this.scheduleDebouncedSync(id);
-          } else {
-            // User reverted their edit back to lastZh
-            const timer = this.debounceTimers.get(id);
-            if (timer) {
-              clearTimeout(timer);
-              this.debounceTimers.delete(id);
-            }
-            pair.status = "synced";
+          if (liveZh === undefined || liveEn === undefined) {
+            this.pairs.delete(id);
+            uiDirty = true;
+            continue;
           }
-          uiDirty = true;
+
+          const zhChanged = !this.isSuppressed(id, "zh") && liveZh !== pair.currentZh;
+          const enChanged = !this.isSuppressed(id, "en") && liveEn !== pair.currentEn;
+
+          if (zhChanged) {
+            pair.currentZh = liveZh;
+            if (liveZh !== pair.lastZh) {
+              pair.activeSource = "zh";
+              pair.status = "typing";
+              pair.error = undefined;
+              this.scheduleDebouncedSync(id, "zh");
+            } else {
+              this.clearPendingIfReverted(id, pair);
+            }
+            uiDirty = true;
+          } else if (enChanged) {
+            pair.currentEn = liveEn;
+            if (liveEn !== pair.lastEn) {
+              pair.activeSource = "en";
+              pair.status = "typing";
+              pair.error = undefined;
+              this.scheduleDebouncedSync(id, "en");
+            } else {
+              this.clearPendingIfReverted(id, pair);
+            }
+            uiDirty = true;
+          }
         }
       }
 
       if (uiDirty) {
         this.emit();
       }
+
+      // 2. Auto-detect and translate newly added unbound paragraphs
+      if (checkUnbound) {
+        const now = Date.now();
+        const newParaDelay = Math.max(cfg.debounceMs || 1200, 1500);
+        const activeIndices = new Set<number>();
+
+        for (const { index, text } of snapshot.unboundParas) {
+          activeIndices.add(index);
+          if (this.ignoredUnboundTexts.has(text) || this.activeAutoTranslates.has(text)) {
+            continue;
+          }
+
+          const lang = isReadyForAutoTranslate(text);
+          if (!lang) continue;
+
+          const prev = this.unboundTracker.get(index);
+          if (!prev || prev.text !== text) {
+            this.unboundTracker.set(index, { text, lastChangedAt: now });
+          } else if (now - prev.lastChangedAt >= newParaDelay) {
+            this.unboundTracker.delete(index);
+            this.activeAutoTranslates.add(text);
+            void this.autoTranslateNewParagraph(text, lang);
+          }
+        }
+
+        for (const idx of this.unboundTracker.keys()) {
+          if (!activeIndices.has(idx)) {
+            this.unboundTracker.delete(idx);
+          }
+        }
+      }
     } catch {
-      // Silently ignore transient Word busy errors (e.g. while user has a modal dialog open)
+      // Ignore transient Word busy errors (e.g., modal dialogs)
     } finally {
       this.isPolling = false;
     }
   }
 
-  private scheduleDebouncedSync(id: string): void {
+  private async autoTranslateNewParagraph(text: string, lang: LangCode): Promise<void> {
+    try {
+      const created = await this.bindUnboundParagraphByText(text, lang);
+      if (created) {
+        await this.finishInitialTranslation(created.id, created.sourceLang, created.sourceText);
+      }
+    } catch {
+      // Error state is already shown in the bound pair card
+    } finally {
+      this.activeAutoTranslates.delete(text);
+    }
+  }
+
+  private clearPendingIfReverted(id: string, pair: SyncPair): void {
+    if (pair.currentZh === pair.lastZh && pair.currentEn === pair.lastEn) {
+      const timer = this.debounceTimers.get(id);
+      if (timer) {
+        clearTimeout(timer);
+        this.debounceTimers.delete(id);
+      }
+      pair.status = "synced";
+    }
+  }
+
+  private scheduleDebouncedSync(id: string, sourceLang: LangCode): void {
     const existing = this.debounceTimers.get(id);
     if (existing) clearTimeout(existing);
 
     const delay = Math.max(400, this.getConfig().debounceMs || 1200);
     const timer = setTimeout(() => {
       this.debounceTimers.delete(id);
-      void this.syncPairNow(id);
+      void this.syncPairNow(id, sourceLang);
     }, delay);
 
     this.debounceTimers.set(id, timer);
@@ -494,17 +816,21 @@ export class WordLiveSyncEngine {
     });
   }
 
-  private async writeEnglishTranslation(id: string, enText: string): Promise<void> {
+  private async writeSideText(
+    id: string,
+    lang: LangCode,
+    text: string
+  ): Promise<void> {
     await Word.run(async (context) => {
-      const enControls = context.document.contentControls.getByTag(`${EN_TAG_PREFIX}${id}`);
-      enControls.load("items");
+      const controls = context.document.contentControls.getByTag(tagFor(lang, id));
+      controls.load("items");
       await context.sync();
 
-      const enCC = enControls.items[0];
-      if (!enCC) return;
+      const cc = controls.items[0];
+      if (!cc) return;
 
       // Replace text in-place without moving the user's cursor
-      enCC.insertText(enText, Word.InsertLocation.replace);
+      cc.insertText(text, Word.InsertLocation.replace);
       await context.sync();
     });
   }
