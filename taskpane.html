@@ -79,15 +79,21 @@
             />
           </label>
 
-          <label class="field">
-            <span>模型名称</span>
+          <div class="field">
+            <div class="field-header">
+              <span>模型名称</span>
+              <button id="btn-fetch-models" class="btn-link" type="button">
+                拉取可用模型
+              </button>
+            </div>
             <input
               id="input-model"
               type="text"
-              placeholder="deepseek-chat"
+              placeholder="deepseek-chat / gpt-4o-mini"
               required
             />
-          </label>
+            <select id="select-fetched-models" class="hidden"></select>
+          </div>
 
           <label class="field">
             <span>防抖延迟（毫秒）</span>

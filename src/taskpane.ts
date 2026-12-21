@@ -1,5 +1,6 @@
 import "./styles.css";
 import { loadConfig, PROVIDER_PRESETS, saveConfig } from "./services/config";
+import { fetchAvailableModels } from "./services/translator";
 import { isWordHost, WordLiveSyncEngine } from "./services/wordSync";
 import { SyncPair, SyncPairStatus, TranslatorConfig } from "./types";
 
@@ -119,6 +120,42 @@ function initSettingsForm(): void {
     if (preset && preset.id !== "custom") {
       baseUrlInput.value = preset.baseUrl;
       modelInput.value = preset.defaultModel;
+    }
+  });
+
+  const fetchModelsBtn = $("btn-fetch-models") as HTMLButtonElement;
+  const fetchedModelsSelect = $("select-fetched-models") as HTMLSelectElement;
+
+  fetchModelsBtn.addEventListener("click", async () => {
+    fetchModelsBtn.disabled = true;
+    fetchModelsBtn.textContent = "拉取中...";
+    try {
+      const models = await fetchAvailableModels(
+        baseUrlInput.value.trim(),
+        apiKeyInput.value.trim()
+      );
+      if (models.length === 0) {
+        showToast("接口未返回可用模型列表，请手动填写模型名", true);
+        return;
+      }
+      fetchedModelsSelect.innerHTML =
+        `<option value="">— 选择一个可用模型 (${models.length}个) —</option>` +
+        models
+          .map((m) => `<option value="${escapeHtml(m)}">${escapeHtml(m)}</option>`)
+          .join("");
+      fetchedModelsSelect.classList.remove("hidden");
+      showToast(`已拉取到 ${models.length} 个可用模型，请从下拉框选择`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      fetchModelsBtn.disabled = false;
+      fetchModelsBtn.textContent = "拉取可用模型";
+    }
+  });
+
+  fetchedModelsSelect.addEventListener("change", () => {
+    if (fetchedModelsSelect.value) {
+      modelInput.value = fetchedModelsSelect.value;
     }
   });
 

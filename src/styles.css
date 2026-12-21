@@ -320,6 +320,17 @@ body {
   color: var(--muted);
 }
 
+.field-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.hidden {
+  display: none;
+}
+
 .field input,
 .field select,
 .field textarea {

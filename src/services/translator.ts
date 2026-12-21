@@ -123,3 +123,41 @@ export async function translateIncremental(
     signal
   );
 }
+
+/**
+ * Fetches available model IDs from the configured OpenAI-compatible `/models` endpoint.
+ */
+export async function fetchAvailableModels(
+  baseUrlRaw: string,
+  apiKey: string
+): Promise<string[]> {
+  const baseUrl = baseUrlRaw.replace(/\/+$/, "");
+  if (!baseUrl) {
+    throw new Error("请先填写 API Base URL。");
+  }
+
+  const headers: Record<string, string> = {};
+  if (apiKey) {
+    headers["Authorization"] = `Bearer ${apiKey}`;
+  }
+
+  const response = await fetch(`${baseUrl}/models`, {
+    method: "GET",
+    headers,
+  });
+
+  if (!response.ok) {
+    const detail = await response.text().catch(() => "");
+    throw new Error(`获取模型列表失败 (${response.status}): ${detail.slice(0, 120) || response.statusText}`);
+  }
+
+  const payload = (await response.json()) as {
+    data?: Array<{ id?: string }>;
+  };
+
+  const ids = (payload.data ?? [])
+    .map((item) => item.id?.trim())
+    .filter((id): id is string => Boolean(id));
+
+  return Array.from(new Set(ids)).sort((a, b) => a.localeCompare(b));
+}
