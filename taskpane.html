@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>实时双语同步翻译</title>
+    <!-- Office.js runtime -->
+    <script src="https://appsforoffice.microsoft.com/lib/1/hosted/office.js"></script>
+  </head>
+  <body>
+    <div class="app">
+      <header class="header">
+        <div class="title-row">
+          <div class="logo-dot"></div>
+          <h1>实时双语同步翻译</h1>
+        </div>
+        <span id="host-badge" class="badge badge-muted">连接中...</span>
+      </header>
+
+      <section class="action-card">
+        <button id="btn-translate" class="btn-primary" type="button">
+          ✨ 翻译当前段落并绑定
+        </button>
+        <p class="hint">
+          将光标放在任意中文段落中点击上方按钮，自动在下一段生成英文译文并建立联动。
+        </p>
+
+        <div class="toggle-row">
+          <label class="switch-label" for="toggle-autosync">
+            <span>修改中文时自动同步英文</span>
+            <small id="debounce-label">停顿 1.2 秒后触发增量更新</small>
+          </label>
+          <input id="toggle-autosync" type="checkbox" class="switch" checked />
+        </div>
+      </section>
+
+      <div id="toast" class="toast hidden" role="status"></div>
+
+      <section class="panel">
+        <div class="panel-header">
+          <h2>已绑定段落 (<span id="pair-count">0</span>)</h2>
+          <button id="btn-scan" class="btn-link" type="button">重新扫描</button>
+        </div>
+        <div id="pair-list" class="pair-list">
+          <div class="empty-state">
+            暂无已绑定段落。<br />选中一段中文并点击上方按钮开始。
+          </div>
+        </div>
+      </section>
+
+      <details class="panel settings-panel" id="settings-details">
+        <summary class="panel-header">
+          <h2>翻译模型设置</h2>
+          <span class="chevron">▾</span>
+        </summary>
+        <form id="settings-form" class="settings-form">
+          <label class="field">
+            <span>服务商预设</span>
+            <select id="input-provider"></select>
+          </label>
+
+          <label class="field">
+            <span>API Base URL</span>
+            <input
+              id="input-baseurl"
+              type="url"
+              placeholder="https://api.deepseek.com/v1"
+              required
+            />
+          </label>
+
+          <label class="field">
+            <span>API Key</span>
+            <input
+              id="input-apikey"
+              type="password"
+              placeholder="sk-..."
+              autocomplete="off"
+            />
+          </label>
+
+          <label class="field">
+            <span>模型名称</span>
+            <input
+              id="input-model"
+              type="text"
+              placeholder="deepseek-chat"
+              required
+            />
+          </label>
+
+          <label class="field">
+            <span>防抖延迟（毫秒）</span>
+            <input
+              id="input-debounce"
+              type="number"
+              min="400"
+              max="5000"
+              step="100"
+              value="1200"
+            />
+          </label>
+
+          <label class="field">
+            <span>附加翻译风格 / 术语要求（可选）</span>
+            <textarea
+              id="input-prompt"
+              rows="2"
+              placeholder="例如：偏学术论文风格；将“大模型”译为 LLM"
+            ></textarea>
+          </label>
+
+          <button type="submit" class="btn-secondary">保存设置</button>
+        </form>
+      </details>
+    </div>
+
+    <script type="module" src="/src/taskpane.ts"></script>
+  </body>
+</html>
