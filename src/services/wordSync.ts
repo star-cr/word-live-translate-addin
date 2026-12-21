@@ -533,6 +533,132 @@ export class WordLiveSyncEngine {
     this.emit();
   }
 
+  /**
+   * Unbinds all paired Content Controls in the document while keeping all Chinese and English text.
+   */
+  public async unbindAllPairs(): Promise<number> {
+    if (!isWordHost()) return 0;
+
+    for (const timer of this.debounceTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.debounceTimers.clear();
+    for (const ctrl of this.abortControllers.values()) {
+      ctrl.abort();
+    }
+    this.abortControllers.clear();
+
+    const result = await Word.run(async (context) => {
+      const allCCs = context.document.contentControls;
+      allCCs.load("items/tag, items/text");
+      await context.sync();
+
+      const keptTexts: string[] = [];
+      let removedControls = 0;
+
+      for (const cc of allCCs.items) {
+        if (cc.tag.startsWith(ZH_TAG_PREFIX) || cc.tag.startsWith(EN_TAG_PREFIX)) {
+          const t = cc.text.trim();
+          if (t) keptTexts.push(t);
+          cc.delete(true);
+          removedControls += 1;
+        }
+      }
+      await context.sync();
+      return { keptTexts, removedControls };
+    });
+
+    for (const t of result.keptTexts) {
+      this.ignoredUnboundTexts.add(t);
+    }
+
+    const pairCount = this.pairs.size || Math.ceil(result.removedControls / 2);
+    this.pairs.clear();
+    this.emit();
+    return pairCount;
+  }
+
+  /**
+   * Deletes all bound paragraphs of the specified language ("zh" or "en") and unwraps
+   * the remaining opposite-language Content Controls while keeping their text intact.
+   */
+  public async deleteAllByLanguage(langToDelete: LangCode): Promise<number> {
+    if (!isWordHost()) return 0;
+
+    for (const timer of this.debounceTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.debounceTimers.clear();
+    for (const ctrl of this.abortControllers.values()) {
+      ctrl.abort();
+    }
+    this.abortControllers.clear();
+
+    const deletePrefix = langToDelete === "zh" ? ZH_TAG_PREFIX : EN_TAG_PREFIX;
+    const keepPrefix = langToDelete === "zh" ? EN_TAG_PREFIX : ZH_TAG_PREFIX;
+
+    const result = await Word.run(async (context) => {
+      const allCCs = context.document.contentControls;
+      allCCs.load("items/tag, items/text");
+      const bodyParas = context.document.body.paragraphs;
+      bodyParas.load(
+        "items/parentContentControlOrNullObject/isNullObject, items/parentContentControlOrNullObject/tag"
+      );
+      await context.sync();
+
+      const keptTexts: string[] = [];
+      let deletedCount = 0;
+
+      // 1. Unwrap the kept language controls so their text remains clean
+      for (const cc of allCCs.items) {
+        if (cc.tag.startsWith(keepPrefix)) {
+          const t = cc.text.trim();
+          if (t) keptTexts.push(t);
+          cc.delete(true);
+        } else if (cc.tag.startsWith(deletePrefix)) {
+          deletedCount += 1;
+        }
+      }
+
+      // 2. Delete paragraphs belonging to the target language (in reverse order)
+      //    leaving no blank lines; for the very last paragraph in the document, clear via cc.delete(false).
+      const totalParas = bodyParas.items.length;
+      for (let i = totalParas - 1; i >= 0; i -= 1) {
+        const p = bodyParas.items[i];
+        const parent = p.parentContentControlOrNullObject;
+        if (!parent.isNullObject && parent.tag.startsWith(deletePrefix)) {
+          if (i < totalParas - 1) {
+            p.delete();
+          } else {
+            parent.delete(false);
+          }
+        }
+      }
+      await context.sync();
+
+      // 3. Fallback cleanup for any remaining inline controls with deletePrefix
+      const remainingCCs = context.document.contentControls;
+      remainingCCs.load("items/tag");
+      await context.sync();
+      for (const cc of remainingCCs.items) {
+        if (cc.tag.startsWith(deletePrefix)) {
+          cc.delete(false);
+        }
+      }
+      await context.sync();
+
+      return { deletedCount, keptTexts };
+    });
+
+    for (const t of result.keptTexts) {
+      this.ignoredUnboundTexts.add(t);
+    }
+
+    this.pairs.clear();
+    this.emit();
+    return result.deletedCount;
+  }
+
   private async finishInitialTranslation(
     id: string,
     sourceLang: LangCode,

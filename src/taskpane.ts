@@ -64,6 +64,8 @@ function escapeHtml(text: string): string {
 
 function renderPairs(pairs: SyncPair[]): void {
   $("pair-count").textContent = String(pairs.length);
+  const batchBar = $("batch-bar");
+  batchBar.classList.toggle("hidden", pairs.length === 0);
   const container = $("pair-list");
 
   if (pairs.length === 0) {
@@ -253,6 +255,61 @@ function bindActions(): void {
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), true);
     }
+  });
+
+  const bindTwoStepButton = (
+    buttonId: string,
+    defaultLabel: string,
+    confirmLabel: string,
+    action: () => Promise<void>
+  ) => {
+    const btn = $(buttonId) as HTMLButtonElement;
+    let resetTimer: ReturnType<typeof setTimeout> | null = null;
+    let armed = false;
+
+    const reset = () => {
+      armed = false;
+      btn.classList.remove("confirming");
+      btn.textContent = defaultLabel;
+      if (resetTimer) {
+        clearTimeout(resetTimer);
+        resetTimer = null;
+      }
+    };
+
+    btn.addEventListener("click", async () => {
+      if (!armed) {
+        armed = true;
+        btn.classList.add("confirming");
+        btn.textContent = confirmLabel;
+        resetTimer = setTimeout(reset, 4000);
+        return;
+      }
+      reset();
+      btn.disabled = true;
+      try {
+        await action();
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  };
+
+  bindTwoStepButton("btn-unbind-all", "全部解绑", "确认全部解绑?", async () => {
+    const count = await engine.unbindAllPairs();
+    showToast(`已解除全部 ${count} 组绑定（中英文内容均保留）`);
+  });
+
+  bindTwoStepButton("btn-delete-all-zh", "删全部中文", "确认删中文?", async () => {
+    const count = await engine.deleteAllByLanguage("zh");
+    showToast(`已删除全部 ${count} 段中文（已保留所有英文并解绑）`);
+  });
+
+  bindTwoStepButton("btn-delete-all-en", "删全部英文", "确认删英文?", async () => {
+    const count = await engine.deleteAllByLanguage("en");
+    showToast(`已删除全部 ${count} 段英文（已保留所有中文并解绑）`);
   });
 
   $("pair-list").addEventListener("click", async (e) => {
